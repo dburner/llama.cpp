@@ -349,6 +349,10 @@ struct server_task_result_cmpl_final : server_task_result {
     common_chat_msg    oaicompat_msg; // to be populated by update()
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
+    // Legacy OpenAI completions compatibility: when echo=true, these contain
+    // one entry for every prompt token.  The first token has no conditional
+    // probability and is represented with a null token_logprob in JSON.
+    std::vector<completion_token_output> prompt_probs_output;
     bool is_updated = false;
 
     // for OpenAI Responses API

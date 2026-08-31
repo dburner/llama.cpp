@@ -374,10 +374,56 @@ json server_task_result_cmpl_final::usage_json_oaicompat() {
 json server_task_result_cmpl_final::to_json_oaicompat() {
     std::time_t t = std::time(0);
     json logprobs = json(nullptr); // OAI default to null
-    if (!stream && probs_output.size() > 0) {
-        logprobs = json{
-            {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
-        };
+    const bool echo = generation_params.chat_parser_params.echo;
+    if (!stream && !probs_output.empty()) {
+        if (!echo) {
+            logprobs = json{
+                {"content", completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs)},
+            };
+        } else {
+            // lm-eval's local-completions adapter still consumes the legacy
+            // OpenAI completions shape.  In particular it needs the actual
+            // conditional log probability for every echoed prompt token,
+            // including tokens outside top_logprobs.
+            json token_logprobs = json::array();
+            json tokens         = json::array();
+            json text_offset    = json::array();
+            json top_logprobs   = json::array();
+            size_t offset = 0;
+
+            auto append_legacy = [&](const completion_token_output & item, bool first) {
+                const std::string piece = item.text_to_send;
+                tokens.push_back(piece);
+                text_offset.push_back(offset);
+                offset += piece.size();
+
+                if (first) {
+                    token_logprobs.push_back(nullptr);
+                    top_logprobs.push_back(nullptr);
+                } else {
+                    token_logprobs.push_back(completion_token_output::logarithm(item.prob));
+                    json top = json::object();
+                    for (const auto & p : item.probs) {
+                        top[std::string(p.txt)] = completion_token_output::logarithm(p.prob);
+                    }
+                    top_logprobs.push_back(std::move(top));
+                }
+            };
+
+            for (size_t i = 0; i < prompt_probs_output.size(); ++i) {
+                append_legacy(prompt_probs_output[i], i == 0);
+            }
+            for (const auto & item : probs_output) {
+                append_legacy(item, false);
+            }
+
+            logprobs = json{
+                {"tokens",          std::move(tokens)},
+                {"token_logprobs",  std::move(token_logprobs)},
+                {"text_offset",     std::move(text_offset)},
+                {"top_logprobs",    std::move(top_logprobs)},
+            };
+        }
     }
     json finish_reason = "length";
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
@@ -386,7 +432,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     json res = json {
         {"choices",            json::array({
             json{
-                {"text",          content},
+                {"text",          echo ? prompt + content : content},
                 {"index",         index},
                 {"logprobs",      logprobs},
                 {"finish_reason", finish_reason},

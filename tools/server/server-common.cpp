@@ -1030,10 +1030,9 @@ json oaicompat_completion_params_parse(const json & body) {
         llama_params["stop"] = json_value(body, "stop", json::array());
     }
 
-    // Handle "echo" field
-    if (json_value(body, "echo", false)) {
-        throw std::runtime_error("Only no echo is supported");
-    }
+    // Handle "echo" field.  The schema carries this through to the task's
+    // chat parser parameters; completion responses use it to emit the legacy
+    // prompt-plus-completion logprobs arrays.
 
     // Params supported by OAI but unsupported by llama.cpp
     static const std::vector<std::string> unsupported_params { "best_of", "suffix" };

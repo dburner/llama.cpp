@@ -282,6 +282,7 @@ struct server_slot {
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
+    std::vector<completion_token_output> prompt_token_probs;
 
     bool has_next_token = true;
     bool has_new_line   = false;
@@ -386,6 +387,7 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        prompt_token_probs.clear();
         json_schema = json();
 
         task_prev = std::move(task);
@@ -433,6 +435,10 @@ struct server_slot {
     bool need_embd() const {
         GGML_ASSERT(task);
         return task->need_embd();
+    }
+
+    bool need_prompt_probs() const {
+        return task && task->params.chat_parser_params.echo && task->params.sampling.n_probs > 0;
     }
 
     // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
@@ -1808,6 +1814,18 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // Reserve one record per prompt token for the legacy echo/logprobs
+        // response.  Probabilities are filled as prompt logits are produced;
+        // the first token intentionally remains probability-less.
+        if (slot.need_prompt_probs()) {
+            slot.prompt_token_probs.resize(slot.task->tokens.size());
+            for (size_t i = 0; i < slot.task->tokens.size(); ++i) {
+                const llama_token tok = slot.task->tokens[i];
+                slot.prompt_token_probs[i].tok = tok;
+                slot.prompt_token_probs[i].text_to_send = common_token_to_piece(ctx_tgt, tok, params_base.special);
+            }
+        }
+
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
             : SLOT_STATE_STARTED;
@@ -1948,6 +1966,51 @@ private:
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
 
         return slot.has_next_token; // continue
+    }
+
+    void populate_prompt_token_prob(const server_slot & slot, completion_token_output & result, int idx, llama_token target) const {
+        const float * logits = llama_get_logits_ith(ctx_tgt, idx);
+        if (logits == nullptr || target < 0 || target >= llama_vocab_n_tokens(vocab)) {
+            return;
+        }
+
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        float max_logit = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < n_vocab; ++i) {
+            max_logit = std::max(max_logit, logits[i]);
+        }
+
+        double sum_exp = 0.0;
+        for (int i = 0; i < n_vocab; ++i) {
+            sum_exp += std::exp((double) logits[i] - max_logit);
+        }
+        const double log_norm = (double) max_logit + std::log(sum_exp);
+        result.prob = (float) std::exp((double) logits[target] - log_norm);
+
+        // Keep the requested top-N values in the legacy top_logprobs map.
+        // Unlike the older generated-token helper, these are normalized using
+        // the complete vocabulary so the target logprob is exact.
+        std::vector<llama_token_data> top;
+        top.reserve(n_vocab);
+        for (int i = 0; i < n_vocab; ++i) {
+            top.push_back({ i, logits[i], 0.0f });
+        }
+        const size_t n_top = std::min<size_t>((size_t) slot.task->params.sampling.n_probs, top.size());
+        if (n_top > 0) {
+            std::partial_sort(top.begin(), top.begin() + n_top, top.end(),
+                [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.logit > b.logit;
+                });
+            result.probs.reserve(n_top);
+            for (size_t i = 0; i < n_top; ++i) {
+                top[i].p = (float) std::exp((double) top[i].logit - log_norm);
+                result.probs.push_back({
+                    top[i].id,
+                    common_token_to_piece(ctx_tgt, top[i].id, params_base.special),
+                    top[i].p,
+                });
+            }
+        }
     }
 
     void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
@@ -2131,6 +2194,10 @@ private:
                         slot.generated_token_probs.begin(),
                         slot.generated_token_probs.end());
             }
+        }
+
+        if (slot.need_prompt_probs()) {
+            res->prompt_probs_output = slot.prompt_token_probs;
         }
 
         res->generation_params = slot.task->params; // copy the parameters
@@ -3093,6 +3160,15 @@ private:
                     return;
                 }
 
+                // The context's output buffer is sized for the normal
+                // generation case (usually one output row).  Prompt
+                // logprob requests therefore process one prompt token per
+                // decode cycle instead of requesting an oversized output
+                // buffer or silently dropping rows.
+                if (batch.size() > 0 && slot.need_prompt_probs() && slot_batched != &slot) {
+                    return;
+                }
+
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
@@ -3258,6 +3334,14 @@ private:
                                 }
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
+                                n_past = 0;
+                            }
+
+                            // Prompt logprobs must be recomputed for every
+                            // token.  Reusing a KV prefix would leave the
+                            // corresponding logits unavailable in this
+                            // request's output rows.
+                            if (slot.need_prompt_probs()) {
                                 n_past = 0;
                             }
 
@@ -3432,6 +3516,12 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
+                    // Prompt-logprob requests intentionally evaluate one
+                    // token per cycle, so regular completion checkpoints
+                    // would add a large allocation/copy per prompt token and
+                    // provide no rollback benefit.
+                    do_checkpoint = do_checkpoint && !slot.need_prompt_probs();
+
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -3515,9 +3605,13 @@ private:
                         add_ok &= batch.add(slot.id,
                             cur_tok,
                             /* pos       = */ slot.prompt.tokens.pos_next(),
-                            /* output    = */ slot.need_embd(),
+                            /* output    = */ slot.need_embd() || slot.need_prompt_probs(),
                             /* is_prompt = */ true);
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        if (slot.need_prompt_probs()) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -3780,6 +3874,28 @@ private:
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
+                }
+            }
+
+            // Prompt logits are requested by the legacy OpenAI `echo=true`
+            // compatibility path.  A logit row at prompt position p gives the
+            // conditional distribution for prompt token p+1.
+            if (slot.need_prompt_probs()) {
+                for (int i = off; i < off + n_batch_tokens; ++i) {
+                    const auto & bt = batch.tokens[i];
+                    if (bt.id_slot != slot.id || !bt.is_prompt || !bt.output) {
+                        continue;
+                    }
+
+                    const size_t target_idx = (size_t) bt.pos + 1;
+                    if (target_idx >= slot.prompt_token_probs.size()) {
+                        continue;
+                    }
+
+                    auto & target = slot.prompt_token_probs[target_idx];
+                    if (target.probs.empty()) {
+                        populate_prompt_token_prob(slot, target, i - off, slot.task->tokens[target_idx]);
+                    }
                 }
             }
 
