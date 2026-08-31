@@ -504,6 +504,13 @@ struct common_params {
 
     struct common_params_model model;
 
+    // Qwen3.5 Flash-Next graft controls.  The table path is accepted so the
+    // CLI can report the loader boundary; until multi-GGUF composition is
+    // available it is intentionally not opened by llama_model_load.
+    std::string ngram_file;
+    int32_t ngram_layer = -1;
+    float ngram_gate = -1.0f;
+
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT

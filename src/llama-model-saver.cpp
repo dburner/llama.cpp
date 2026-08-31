@@ -340,6 +340,10 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,  std::vector<uint64_t>(
                 hparams.ple_head_vocab_sizes.begin(),
                 hparams.ple_head_vocab_sizes.begin() + hparams.ple_n_heads));
+        if (model->arch == LLM_ARCH_QWEN35) {
+            add_kv(LLM_KV_QWEN35_NGRAM_LAYER, hparams.qwen35_ngram_layer);
+            add_kv(LLM_KV_QWEN35_NGRAM_GATE,  hparams.qwen35_ngram_gate);
+        }
     }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;

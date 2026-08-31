@@ -320,6 +320,12 @@ struct llama_hparams {
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;
 
+    // Optional Qwen3.5 n-gram graft.  The merged 4B experiment injects the
+    // direct 2560-wide lookup into the residual stream entering zero-based
+    // blk.2.  Gate/alpha is deliberately zero by default for a safe A/B run.
+    uint32_t qwen35_ngram_layer = 2;
+    float    qwen35_ngram_gate  = 0.0f;
+
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141
     llama_token dec_start_token_id = LLAMA_TOKEN_NULL;

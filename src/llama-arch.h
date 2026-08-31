@@ -311,6 +311,10 @@ enum llm_kv {
     LLM_KV_PLE_EOS_TOKEN_ID,
     LLM_KV_PLE_IMAGE_TOKEN_ID,
 
+    // Qwen3.5 Flash-Next n-gram graft (optional, disabled when absent)
+    LLM_KV_QWEN35_NGRAM_LAYER,
+    LLM_KV_QWEN35_NGRAM_GATE,
+
     LLM_KV_HASH_LAYER_COUNT,
 
     LLM_KV_ROPE_DIMENSION_COUNT,

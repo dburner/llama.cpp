@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <filesystem>
+#include <map>
 #include <regex>
 
 static const size_t kiB = 1024;
@@ -540,6 +542,7 @@ llama_model_loader::llama_model_loader(
         bool check_tensors,
         bool no_alloc,
         bool load_mtp,
+        const char * ngram_file,
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
@@ -705,6 +708,178 @@ llama_model_loader::llama_model_loader(
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+    }
+
+    // Flash-Next is distributed as a qwen4exp model split, while the target
+    // Qwen3.5 model is a different GGUF.  Compose only the PLE metadata and
+    // tensor index here.  Tensor payloads remain owned by their original
+    // files, so the 32 GiB lookup table is mmap/lazy-read rather than copied.
+    if (ngram_file != nullptr && ngram_file[0] != '\0') {
+        if (fname.empty()) {
+            throw std::runtime_error("--ngram-file requires a file-backed main model");
+        }
+
+        namespace fs = std::filesystem;
+        const fs::path requested(ngram_file);
+        fs::path directory = fs::is_directory(requested) ? requested : requested.parent_path();
+        if (directory.empty()) {
+            directory = fs::current_path();
+        }
+
+        // The official files use <stem>-00001-of-00003.gguf.  Resolve an
+        // explicit metadata shard to the complete family and reject a
+        // partial directory instead of silently running without the table.
+        std::regex split_re(R"(^(.+)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+        std::string stem;
+        int expected = 0;
+        std::smatch requested_match;
+        const bool requested_is_directory = fs::is_directory(requested);
+        const std::string requested_name = requested.filename().string();
+        if (!requested_is_directory && !std::regex_match(requested_name, requested_match, split_re)) {
+            throw std::runtime_error(format("--ngram-file '%s' must be an official split shard or its directory", ngram_file));
+        }
+        if (!requested_is_directory) {
+            stem = requested_match[1].str();
+            expected = std::stoi(requested_match[3].str());
+        }
+
+        // Group files by the complete filename stem and declared shard count.
+        // A directory may contain several GGUF families, so do not silently
+        // choose whichever family directory_iterator happens to return first.
+        using split_key = std::pair<std::string, int>;
+        std::map<split_key, std::vector<std::pair<int, fs::path>>> candidates;
+        for (const auto & entry : fs::directory_iterator(directory)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".gguf") {
+                continue;
+            }
+            std::smatch match;
+            const std::string entry_name = entry.path().filename().string();
+            if (!std::regex_match(entry_name, match, split_re)) {
+                continue;
+            }
+            const int index = std::stoi(match[2].str());
+            const int count = std::stoi(match[3].str());
+            if (index < 1 || count < 1 || index > count) {
+                continue;
+            }
+            candidates[{match[1].str(), count}].emplace_back(index, entry.path());
+        }
+
+        std::vector<std::pair<int, fs::path>> sidecar_paths;
+        if (requested_is_directory) {
+            std::vector<split_key> complete;
+            for (const auto & candidate : candidates) {
+                auto paths = candidate.second;
+                std::sort(paths.begin(), paths.end());
+                if ((int) paths.size() != candidate.first.second) {
+                    continue;
+                }
+                bool contiguous = true;
+                for (int i = 0; i < candidate.first.second; ++i) {
+                    contiguous = contiguous && paths[i].first == i + 1;
+                }
+                if (contiguous) {
+                    complete.push_back(candidate.first);
+                }
+            }
+            if (complete.size() != 1) {
+                throw std::runtime_error(format("--ngram-file directory '%s' must contain exactly one complete GGUF split (found %zu)",
+                        ngram_file, complete.size()));
+            }
+            stem = complete.front().first;
+            expected = complete.front().second;
+        }
+        const auto candidate = candidates.find({stem, expected});
+        if (candidate != candidates.end()) {
+            sidecar_paths = candidate->second;
+        }
+        std::sort(sidecar_paths.begin(), sidecar_paths.end());
+        if (expected <= 0 || (int) sidecar_paths.size() != expected) {
+            throw std::runtime_error(format("--ngram-file '%s' is not a complete GGUF split (found %zu of %d shards)",
+                    ngram_file, sidecar_paths.size(), expected));
+        }
+        for (int i = 0; i < expected; ++i) {
+            if (sidecar_paths[i].first != i + 1) {
+                throw std::runtime_error(format("--ngram-file split is missing shard %05d", i + 1));
+            }
+        }
+
+        gguf_init_params sidecar_params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context_ptr sidecar_meta { gguf_init_from_file(sidecar_paths.front().second.string().c_str(), sidecar_params) };
+        if (!sidecar_meta) {
+            throw std::runtime_error(format("failed to load Flash-Next metadata shard: %s", sidecar_paths.front().second.string().c_str()));
+        }
+        const int64_t arch_kid = gguf_find_key(sidecar_meta.get(), "general.architecture");
+        if (arch_kid < 0 || std::string(gguf_get_val_str(sidecar_meta.get(), arch_kid)) != "qwen4exp") {
+            throw std::runtime_error("--ngram-file must point to the official qwen4exp Flash-Next GGUF split");
+        }
+
+        // Copy only the PLE contract, renaming the source architecture
+        // namespace to the target architecture namespace.  No tokenizer or
+        // model hyperparameters are allowed to leak across the composition.
+        const auto copy_kv = [&](const char * suffix) {
+            const std::string source = std::string("qwen4exp.") + suffix;
+            const std::string target = arch_name + "." + suffix;
+            const int64_t kid = gguf_find_key(sidecar_meta.get(), source.c_str());
+            if (kid < 0) {
+                throw std::runtime_error(format("Flash-Next metadata is missing '%s'", source.c_str()));
+            }
+            const enum gguf_type type = gguf_get_kv_type(sidecar_meta.get(), kid);
+            switch (type) {
+                case GGUF_TYPE_UINT32: gguf_set_val_u32(metadata, target.c_str(), gguf_get_val_u32(sidecar_meta.get(), kid)); break;
+                case GGUF_TYPE_ARRAY:
+                    gguf_set_arr_data(metadata, target.c_str(), gguf_get_arr_type(sidecar_meta.get(), kid),
+                            gguf_get_arr_data(sidecar_meta.get(), kid), gguf_get_arr_n(sidecar_meta.get(), kid));
+                    break;
+                default:
+                    throw std::runtime_error(format("Flash-Next metadata '%s' has unsupported type %s", source.c_str(), gguf_type_name(type)));
+            }
+        };
+        copy_kv("ple.layers");
+        copy_kv("ple.ngram_size");
+        copy_kv("ple.heads_per_ngram");
+        copy_kv("ple.conv_kernel");
+        copy_kv("ple.eos_token_id");
+        copy_kv("ple.image_token_id");
+        copy_kv("embedding_length_per_layer_input");
+        copy_kv("ple.layer_multipliers");
+        copy_kv("ple.head_offsets");
+        copy_kv("ple.head_vocab_sizes");
+        gguf_set_val_str(metadata, (arch_name + ".ngram.source_architecture").c_str(), "qwen4exp");
+
+        for (size_t si = 0; si < sidecar_paths.size(); ++si) {
+            struct ggml_context * ctx_sc = nullptr;
+            gguf_init_params p = { /*.no_alloc =*/ true, /*.ctx =*/ &ctx_sc };
+            gguf_context_ptr sc { gguf_init_from_file(sidecar_paths[si].second.string().c_str(), p) };
+            if (!sc) {
+                throw std::runtime_error(format("failed to load Flash-Next shard: %s", sidecar_paths[si].second.string().c_str()));
+            }
+            // split.no is a GGUF-global key, not architecture-prefixed.
+            const char * split_no_key = "split.no";
+            const int64_t no_kid = gguf_find_key(sc.get(), split_no_key);
+            const int64_t count_kid = gguf_find_key(sc.get(), "split.count");
+            if (no_kid < 0 || count_kid < 0 ||
+                    gguf_get_val_u16(sc.get(), no_kid) != si ||
+                    gguf_get_val_u16(sc.get(), count_kid) != expected) {
+                throw std::runtime_error(format("invalid Flash-Next split index in %s", sidecar_paths[si].second.string().c_str()));
+            }
+            files.emplace_back(new llama_file(sidecar_paths[si].second.string().c_str(), "rb", use_direct_io));
+            const uint16_t file_idx = (uint16_t) (files.size() - 1);
+            contexts.emplace_back(ctx_sc);
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx_sc); cur; cur = ggml_get_next_tensor(ctx_sc, cur)) {
+                const std::string tensor_name = std::string(cur->name);
+                if (weights_map.find(tensor_name) != weights_map.end()) {
+                    throw std::runtime_error(format("Flash-Next tensor '%s' collides with the main model", tensor_name.c_str()));
+                }
+                n_elements += ggml_nelements(cur);
+                n_bytes += ggml_nbytes(cur);
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, sc.get(), cur));
+            }
+        }
+        // The first metadata context is retained in the main metadata only
+        // for its tensor descriptors during this constructor; offsets above
+        // were already captured against each shard's own context.
+        LLAMA_LOG_INFO("%s: composed complete Flash-Next PLE split (%zu shards, mmap/lazy-backed)\n", __func__, sidecar_paths.size());
     }
 
     n_kv      = gguf_get_n_kv(metadata);

@@ -8,6 +8,15 @@
 #include <cmath>
 #include <map>
 
+// Shared with qwen35's optional Flash-Next graft.  The implementation lives
+// in qwen4exp.cpp so the hash, EOS handling, and predecessor lookup cannot
+// silently diverge between the two model paths.
+void llama_ple_hash_indices(
+        const llama_hparams & hparams,
+        const llama_ubatch *  ubatch,
+        const llama_kv_cache_context * mctx,
+        std::vector<int32_t> & indices);
+
 class llama_memory_hybrid_idx_context;
 
 //
@@ -2237,6 +2246,9 @@ struct llama_model_qwen35 : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:
+        // Optional Flash-Next PLE lookup and the fixed table-to-hidden glue.
+        ggml_tensor * build_inp_ngram(const llama_kv_cache_context * mctx);
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,

@@ -1,5 +1,32 @@
 #include "models.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
+
+#include <cinttypes>
+
+// The hash itself is intentionally implemented in qwen4exp.cpp and shared
+// here.  This input only adapts it to qwen35's ordinary hybrid memory.
+class llm_graph_input_qwen35_ngram : public llm_graph_input_i {
+public:
+    llm_graph_input_qwen35_ngram(const llama_model_qwen35 & pmodel,
+            const llama_kv_cache_context * mctx) : pmodel(pmodel), mctx(mctx) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        llama_ple_hash_indices(pmodel.hparams, ubatch, mctx, indices);
+        ggml_backend_tensor_set(rows, indices.data(), 0,
+                indices.size()*ggml_element_size(rows));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn();
+        return rows->ne[0] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * rows = nullptr;
+    const llama_model_qwen35 & pmodel;
+    const llama_kv_cache_context * mctx;
+    std::vector<int32_t> indices;
+};
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -11,6 +38,60 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
     ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
     ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+    // Optional Flash-Next n-gram metadata.  Reuse only the host-side hash
+    // contract from qwen4exp; Qwen3.5 consumes the table directly because
+    // 16 heads * 160 channels already equals this model's 2560-wide hidden
+    // state.  The PLE projection/convolution tensors are intentionally not
+    // loaded or executed by this graft.
+    hparams.is_ple_impl.reset();
+    hparams.ple_n_heads = 0;
+    uint32_t n_ple = 0;
+    ml.get_arr_n(LLM_KV_PLE_LAYERS, n_ple, false);
+    if (n_ple > 0) {
+        std::vector<uint32_t> ple_layers;
+        ml.get_arr(LLM_KV_PLE_LAYERS, ple_layers);
+        GGML_ASSERT(n_ple == 1 && "qwen35 supports only one n-gram hook layer");
+        hparams.qwen35_ngram_layer = ple_layers[0];
+        // A dedicated key permits an A/B override without rewriting the
+        // source PLE layer list; absent means the list remains authoritative.
+        ml.get_key(LLM_KV_QWEN35_NGRAM_LAYER, hparams.qwen35_ngram_layer, false);
+        if (hparams.qwen35_ngram_layer >= hparams.n_layer()) {
+            throw std::runtime_error(format("Qwen3.5 n-gram layer %u is out of range",
+                    hparams.qwen35_ngram_layer));
+        }
+        hparams.is_ple_impl.set(hparams.qwen35_ngram_layer);
+
+        ml.get_key(LLM_KV_PLE_NGRAM_SIZE,      hparams.ple_ngram_size);
+        ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM, hparams.ple_heads_per_ngram);
+        ml.get_key(LLM_KV_PLE_EOS_TOKEN_ID,    hparams.ple_eos_token_id);
+        ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+        ml.get_key(LLM_KV_PLE_IMAGE_TOKEN_ID, hparams.ple_image_token_id, false);
+        // The merged model is inert by default.  --ngram-gate overrides this
+        // metadata value through the normal GGUF KV override mechanism.
+        ml.get_key(LLM_KV_QWEN35_NGRAM_GATE, hparams.qwen35_ngram_gate, false);
+
+        hparams.ple_n_heads = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+        if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM ||
+                hparams.ple_n_heads == 0 || hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS ||
+                hparams.ple_head_dim == 0) {
+            throw std::runtime_error("invalid Qwen3.5 PLE n-gram dimensions");
+        }
+
+        ml.get_arr(LLM_KV_PLE_LAYER_MULTIPLIERS, hparams.ple_layer_multipliers);
+        std::array<uint64_t, LLAMA_MAX_PLE_HEADS> offsets = {};
+        std::array<uint64_t, LLAMA_MAX_PLE_HEADS> sizes = {};
+        ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS, offsets);
+        ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES, sizes);
+        for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+            if (sizes[h] == 0 || offsets[h] > INT32_MAX || sizes[h] > INT32_MAX ||
+                    offsets[h] + sizes[h] > INT32_MAX) {
+                throw std::runtime_error(format("Qwen3.5 PLE head %u range is invalid", h));
+            }
+            hparams.ple_head_offsets[h] = (uint32_t) offsets[h];
+            hparams.ple_head_vocab_sizes[h] = (uint32_t) sizes[h];
+        }
+    }
 
     // NextN/MTP (Qwen3.5/3.6): extra decoder block appended beyond the main stack
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.n_layer_nextn, false);
@@ -46,6 +127,22 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
     output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+    if (hparams.ple_n_heads > 0) {
+        const std::string name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+        const auto & weight = ml.require_weight(name.c_str());
+        const int64_t table_width = weight.tensor->ne[0];
+        const int64_t rows = weight.tensor->ne[1];
+        if (table_width != hparams.ple_head_dim ||
+                hparams.ple_head_dim * hparams.ple_n_heads != n_embd) {
+            throw std::runtime_error(format(
+                    "Qwen3.5 n-gram table width is incompatible: table=%" PRId64
+                    ", heads=%u, head_dim=%u, hidden=%" PRId64,
+                    table_width, hparams.ple_n_heads, hparams.ple_head_dim, n_embd));
+        }
+        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                { hparams.ple_head_dim, rows }, TENSOR_READ_LAZY);
+    }
 
     // if output is NULL, init from the input tok embed
     if (output == NULL) {
@@ -152,6 +249,14 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     auto * inp = build_inp_mem_hybrid();
 
+    ggml_tensor * ngram_emb = nullptr;
+    if (hparams.ple_n_heads > 0 && model.per_layer_tok_embd != nullptr) {
+        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_context *>(inp->mctx);
+        ngram_emb = build_inp_ngram(mctx_hyb->get_attn());
+        // Keep the host-filled gather input in the graph just like qwen4exp.
+        ggml_build_forward_expand(gf, ngram_emb);
+    }
+
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -159,9 +264,20 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
+        // The graft enters the residual stream feeding blk.2 (after blk.0
+        // and blk.1), before that block's input norm.  This is deliberately
+        // different from Flash-Next's PLE path: no key/value projections,
+        // norms, convolution, or 2560->5120 glue are involved.
         ggml_tensor * inpSA = inpL;
+        if (ngram_emb != nullptr && il == (int) hparams.qwen35_ngram_layer) {
+            ggml_tensor * ngram_delta = ggml_scale(ctx0, ngram_emb,
+                    hparams.qwen35_ngram_gate);
+            cb(ngram_delta, "qwen35_ngram_delta", il);
+            inpSA = ggml_add(ctx0, inpSA, ngram_delta);
+            cb(inpSA, "qwen35_input_with_ngram", il);
+        }
 
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(inpSA, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         ggml_build_forward_expand(gf, cur);
@@ -242,6 +358,26 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     cb(z, "z", il);
 
     return { qkv_mixed, z };
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_inp_ngram(
+        const llama_kv_cache_context * mctx) {
+    auto input = std::make_unique<llm_graph_input_qwen35_ngram>(
+            static_cast<const llama_model_qwen35 &>(model), mctx);
+    input->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32,
+            hparams.ple_n_heads * n_tokens);
+    ggml_set_input(input->rows);
+    ggml_tensor * rows = input->rows;
+    res->add_input(std::move(input));
+
+    // This is the same flat PLE gather used by qwen4exp.  Keeping the table
+    // as a regular GGUF tensor lets the loader mmap it and avoids putting the
+    // Flash-Next table in VRAM until a backend explicitly needs a page.
+    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * hparams.ple_n_heads,
+            n_tokens);
+    cb(emb, "qwen35_ngram_emb", -1);
+    return emb;
 }
 
 ggml_tensor * llama_model_qwen35::graph::build_norm_gated(

@@ -3063,6 +3063,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
     add_opt(common_arg(
+        {"--ngram-file"}, "FNAME",
+        "Flash-Next n-gram GGUF (accepted for diagnostics; separate-GGUF loading is not available yet)",
+        [](common_params & params, const std::string & value) {
+            params.ngram_file = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ngram-layer"}, "N",
+        "Qwen3.5 n-gram hook layer (overrides qwen35.ngram.layer metadata)",
+        [](common_params & params, int value) {
+            params.ngram_layer = value;
+            llama_model_kv_override kvo = {};
+            kvo.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+            std::strncpy(kvo.key, "qwen35.ngram.layer", sizeof(kvo.key) - 1);
+            kvo.val_i64 = value;
+            params.kv_overrides.push_back(kvo);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ngram-gate"}, "FLOAT",
+        "Qwen3.5 n-gram gate (overrides qwen35.ngram.gate metadata; default: 0)",
+        [](common_params & params, const std::string & value) {
+            params.ngram_gate = std::stof(value);
+            llama_model_kv_override kvo = {};
+            kvo.tag = LLAMA_KV_OVERRIDE_TYPE_FLOAT;
+            std::strncpy(kvo.key, "qwen35.ngram.gate", sizeof(kvo.key) - 1);
+            kvo.val_f64 = params.ngram_gate;
+            params.kv_overrides.push_back(kvo);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-mu", "--model-url"}, "MODEL_URL",
         "model download url (default: unused)",
         [](common_params & params, const std::string & value) {

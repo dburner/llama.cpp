@@ -1680,6 +1680,10 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
+    if (!params.ngram_file.empty()) {
+        mparams.ngram_file = params.ngram_file.c_str();
+    }
+
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
     }

@@ -306,6 +306,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_PLE_EOS_TOKEN_ID,                       "%s.ple.eos_token_id"                       },
     { LLM_KV_PLE_IMAGE_TOKEN_ID,                     "%s.ple.image_token_id"                     },
 
+    { LLM_KV_QWEN35_NGRAM_LAYER,                    "%s.ngram.layer"                             },
+    { LLM_KV_QWEN35_NGRAM_GATE,                     "%s.ngram.gate"                              },
+
     { LLM_KV_HASH_LAYER_COUNT,                       "%s.hash_layer_count"                       },
 
     { LLM_KV_ROPE_DIMENSION_COUNT,           "%s.rope.dimension_count"                 },

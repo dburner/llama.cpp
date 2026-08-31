@@ -347,6 +347,11 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // Optional Qwen3.5 Flash-Next PLE GGUF (a file or a split directory).
+        // The loader keeps its tensors mmap-backed; it is intentionally not
+        // part of the public model's ordinary GGUF split list.
+        const char * ngram_file;
     };
 
     struct llama_sampler_seq_config {
