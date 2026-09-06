@@ -325,6 +325,8 @@ struct llama_hparams {
     // blk.2.  Gate/alpha is deliberately zero by default for a safe A/B run.
     uint32_t qwen35_ngram_layer = 2;
     float    qwen35_ngram_gate  = 0.0f;
+    bool     qwen35_ple_adapter = false;
+    bool     qwen35_ple_native_bridge_v3 = false;
 
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141

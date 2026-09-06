@@ -576,6 +576,25 @@ struct llama_layer {
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
     struct ggml_tensor * ple_conv1d     = nullptr;
+    struct ggml_tensor * ple_alpha      = nullptr;
+
+    // Qwen3.5 native bridge V3: a frozen four-lane Qwen3.8 PLE core plus
+    // the trained Qwen3.5-to-Qwen3.8/Qwen3.8-to-Qwen3.5 bridge.
+    struct ggml_tensor * ple_v3_native_key        = nullptr;
+    struct ggml_tensor * ple_v3_native_value      = nullptr;
+    struct ggml_tensor * ple_v3_native_norm_key   = nullptr;
+    struct ggml_tensor * ple_v3_native_norm_query = nullptr;
+    struct ggml_tensor * ple_v3_native_norm_conv  = nullptr;
+    struct ggml_tensor * ple_v3_native_conv1d     = nullptr;
+    struct ggml_tensor * ple_v3_query             = nullptr;
+    struct ggml_tensor * ple_v3_query_lane_scale  = nullptr;
+    struct ggml_tensor * ple_v3_query_lane_bias   = nullptr;
+    struct ggml_tensor * ple_v3_output_lane_logits = nullptr;
+    struct ggml_tensor * ple_v3_output            = nullptr;
+    struct ggml_tensor * ple_v3_gate_bias         = nullptr;
+    struct ggml_tensor * ple_v3_gate_temperature  = nullptr;
+    struct ggml_tensor * ple_v3_residual_budget   = nullptr;
+    struct ggml_tensor * ple_v3_alpha             = nullptr;
 
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;

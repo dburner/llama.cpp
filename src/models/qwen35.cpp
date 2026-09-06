@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cinttypes>
+#include <limits>
 
 // The hash itself is intentionally implemented in qwen4exp.cpp and shared
 // here.  This input only adapts it to qwen35's ordinary hybrid memory.
@@ -70,6 +71,27 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         // The merged model is inert by default.  --ngram-gate overrides this
         // metadata value through the normal GGUF KV override mechanism.
         ml.get_key(LLM_KV_QWEN35_NGRAM_GATE, hparams.qwen35_ngram_gate, false);
+        std::string adapter_type;
+        ml.get_key(LLM_KV_QWEN35_PLE_ADAPTER_TYPE, adapter_type, false);
+        hparams.qwen35_ple_native_bridge_v3 = adapter_type == "native_bridge_v3";
+        const bool has_adapter_metadata = ml.get_key(LLM_KV_QWEN35_PLE_ADAPTER_LAYER,
+                hparams.qwen35_ngram_layer, false);
+        if (hparams.qwen35_ple_native_bridge_v3) {
+            LLAMA_LOG_INFO("Qwen3.5: native-bridge V3 inference scale = %.6g (set with --ngram-gate)\n",
+                    hparams.qwen35_ngram_gate);
+            if (!has_adapter_metadata) {
+                throw std::runtime_error("native_bridge_v3 GGUF is missing qwen35.ple.adapter.layer");
+            }
+            // V3 retains all four Qwen3.8 HyperConnection PLE lanes.  This
+            // also reserves a 10240-wide causal-convolution history row.
+            hparams.ple_conv_kernel = 4;
+            hparams.dsv4_hc_mult = 4;
+        } else if (has_adapter_metadata) {
+            // llama_hparams owns allocation of the causal-history row.  The
+            // one-stream adapter has one hidden-width stream and kernel 4.
+            hparams.ple_conv_kernel = 4;
+            hparams.dsv4_hc_mult = 1;
+        }
 
         hparams.ple_n_heads = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
         if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM ||
@@ -189,6 +211,67 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, flags);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, flags);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
+
+        if (il == (int) hparams.qwen35_ngram_layer && hparams.qwen35_ple_native_bridge_v3) {
+            // GGUF matrices use [input, output] dimensions.  These tensors
+            // are required: accepting a partial V3 graph would silently run
+            // a different adapter than the checkpoint that was evaluated.
+            layer.ple_v3_native_key = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_KEY, "weight", il),
+                    { n_embd, 4*n_embd }, flags);
+            layer.ple_v3_native_value = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_VALUE, "weight", il),
+                    { n_embd, n_embd }, flags);
+            layer.ple_v3_native_norm_key = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_NORM_KEY, "weight", il),
+                    { 4*n_embd }, flags);
+            layer.ple_v3_native_norm_query = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_NORM_QUERY, "weight", il),
+                    { 4*n_embd }, flags);
+            layer.ple_v3_native_norm_conv = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_NORM_CONV, "weight", il),
+                    { 4*n_embd }, flags);
+            layer.ple_v3_native_conv1d = create_tensor(tn(LLM_TENSOR_PLE_V3_NATIVE_CONV1D, "weight", il),
+                    { 4, 4*n_embd }, flags);
+            layer.ple_v3_query = create_tensor(tn(LLM_TENSOR_PLE_V3_QUERY, "weight", il),
+                    { n_embd, n_embd }, flags);
+            layer.ple_v3_query_lane_scale = create_tensor(tn(LLM_TENSOR_PLE_V3_QUERY_LANE_SCALE, "weight", il),
+                    { n_embd, 4 }, flags);
+            layer.ple_v3_query_lane_bias = create_tensor(tn(LLM_TENSOR_PLE_V3_QUERY_LANE_BIAS, "weight", il),
+                    { n_embd, 4 }, flags);
+            layer.ple_v3_output_lane_logits = create_tensor(tn(LLM_TENSOR_PLE_V3_OUTPUT_LANE_LOGITS, "weight", il),
+                    { n_embd, 4 }, flags);
+            layer.ple_v3_output = create_tensor(tn(LLM_TENSOR_PLE_V3_OUTPUT, "weight", il),
+                    { n_embd, n_embd }, flags);
+            layer.ple_v3_gate_bias = create_tensor(tn(LLM_TENSOR_PLE_V3_GATE_BIAS, "weight", il), { 1 }, flags);
+            layer.ple_v3_gate_temperature = create_tensor(tn(LLM_TENSOR_PLE_V3_GATE_TEMPERATURE, "weight", il), { 1 }, flags);
+            layer.ple_v3_residual_budget = create_tensor(tn(LLM_TENSOR_PLE_V3_RESIDUAL_BUDGET, "weight", il), { 1 }, flags);
+            layer.ple_v3_alpha = create_tensor(tn(LLM_TENSOR_PLE_V3_ALPHA, "weight", il), { 1 }, flags);
+            const bool complete = layer.ple_v3_native_key && layer.ple_v3_native_value &&
+                layer.ple_v3_native_norm_key && layer.ple_v3_native_norm_query && layer.ple_v3_native_norm_conv &&
+                layer.ple_v3_native_conv1d && layer.ple_v3_query && layer.ple_v3_query_lane_scale &&
+                layer.ple_v3_query_lane_bias && layer.ple_v3_output_lane_logits && layer.ple_v3_output &&
+                layer.ple_v3_gate_bias && layer.ple_v3_gate_temperature && layer.ple_v3_residual_budget &&
+                layer.ple_v3_alpha;
+            if (!complete) {
+                throw std::runtime_error("native_bridge_v3 GGUF is missing required adapter tensors");
+            }
+            LLAMA_LOG_INFO("Qwen3.5: enabling native-bridge V3 PLE adapter at layer %u\n",
+                           hparams.qwen35_ngram_layer);
+        // The one-stream Qwen35 adapter is optional and is exported only at
+        // its hook layer.  Keep every field optional so legacy table-only
+        // models retain the direct scale-and-add path.
+        } else if (il == (int) hparams.qwen35_ngram_layer && hparams.ple_n_heads > 0) {
+            layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { 4, n_embd }, flags | TENSOR_NOT_REQUIRED);
+            layer.ple_alpha      = create_tensor(tn(LLM_TENSOR_PLE_ALPHA,      "weight", il), { 1 }, flags | TENSOR_NOT_REQUIRED);
+            hparams.qwen35_ple_adapter = layer.ple_key && layer.ple_value &&
+                layer.ple_norm_key && layer.ple_norm_query && layer.ple_norm_conv &&
+                layer.ple_conv1d && layer.ple_alpha;
+            if (hparams.qwen35_ple_adapter) {
+                LLAMA_LOG_INFO("Qwen3.5: enabling one-stream PLE adapter at layer %u\n",
+                               hparams.qwen35_ngram_layer);
+            }
+        }
     };
 
     auto load_block_mtp = [&](int il) {
@@ -270,8 +353,11 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         // norms, convolution, or 2560->5120 glue are involved.
         ggml_tensor * inpSA = inpL;
         if (ngram_emb != nullptr && il == (int) hparams.qwen35_ngram_layer) {
-            ggml_tensor * ngram_delta = ggml_scale(ctx0, ngram_emb,
-                    hparams.qwen35_ngram_gate);
+            ggml_tensor * ngram_delta = hparams.qwen35_ple_native_bridge_v3
+                ? build_ple_native_bridge_v3(inp->get_recr(), ngram_emb, inpL, il)
+                : hparams.qwen35_ple_adapter
+                    ? build_ple_adapter(inp->get_recr(), ngram_emb, inpL, il)
+                    : ggml_scale(ctx0, ngram_emb, hparams.qwen35_ngram_gate);
             cb(ngram_delta, "qwen35_ngram_delta", il);
             inpSA = ggml_add(ctx0, inpSA, ngram_delta);
             cb(inpSA, "qwen35_input_with_ngram", il);
@@ -342,6 +428,185 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     res->t_logits = cur;
 
     ggml_build_forward_expand(gf, cur);
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_conv_state_at(
+        llm_graph_input_rs * inp, ggml_tensor * conv_states_all, ggml_tensor * x,
+        int64_t state_cols, int64_t channels, int il) {
+    const int64_t n_seqs = ubatch.n_seqs;
+    GGML_ASSERT(state_cols * channels == conv_states_all->ne[0]);
+    auto it = ple_rs_rows.find(conv_states_all);
+    if (it == ple_rs_rows.end()) {
+        it = ple_rs_rows.emplace(conv_states_all,
+            build_rs(inp, conv_states_all, state_cols * channels, n_seqs)).first;
+    }
+    ggml_tensor * state = ggml_reshape_3d(ctx0, it->second, state_cols, channels, n_seqs);
+    ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
+    const size_t row_size = ggml_row_size(conv_states_all->type, state_cols * channels);
+    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input, state_cols, channels, n_seqs,
+            conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
+    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all, state_cols * channels, n_seqs,
+            conv_states_all->nb[1], inp->mctx->get_head() * row_size);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
+    return conv_input;
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_ple_adapter(
+        llm_graph_input_rs * inp, ggml_tensor * emb, ggml_tensor * hidden, int il) {
+    auto & l = model.layers[il];
+    auto f32 = [&](ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+    };
+    auto rms_norm = [&](ggml_tensor * x, ggml_tensor * weight) {
+        return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), f32(weight));
+    };
+    ggml_tensor * key = build_lora_mm(l.ple_key, emb);
+    ggml_tensor * value = build_lora_mm(l.ple_value, emb);
+    key = rms_norm(key, l.ple_norm_key);
+    ggml_tensor * query = rms_norm(hidden, l.ple_norm_query);
+    ggml_tensor * score = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query)),
+            1.0f / sqrtf((float) n_embd));
+    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, ggml_sgn(ctx0, score),
+            ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, score), 1e-6f, INFINITY))));
+    ggml_tensor * gated = ggml_mul(ctx0, value, gate);
+    ggml_tensor * conv_norm = rms_norm(gated, l.ple_norm_conv);
+    const int64_t dil = hparams.ple_ngram_size;
+    const int64_t kern = 4;
+    const int64_t hist = (kern - 1) * dil;
+    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+            ggml_reshape_3d(ctx0, conv_norm, n_embd, n_seq_tokens, n_seqs), hist, n_embd, il);
+    ggml_tensor * conv_out = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        const int64_t start = hist - (kern - 1 - k) * dil;
+        ggml_tensor * shifted = ggml_cont(ctx0, ggml_transpose(ctx0,
+            ggml_view_3d(ctx0, padded, n_seq_tokens, n_embd, n_seqs,
+                padded->nb[1], padded->nb[2], ggml_row_size(padded->type, start))));
+        ggml_tensor * wk = ggml_cont(ctx0, ggml_view_2d(ctx0, l.ple_conv1d, 1, n_embd,
+                l.ple_conv1d->nb[1], k * l.ple_conv1d->nb[0]));
+        wk = ggml_reshape_1d(ctx0, wk, n_embd);
+        if (wk->type != GGML_TYPE_F32) wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+    }
+    conv_out = ggml_silu(ctx0, conv_out);
+    conv_out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, conv_out), n_embd, n_tokens);
+    return ggml_mul(ctx0, ggml_add(ctx0, gated, conv_out), f32(l.ple_alpha));
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_ple_native_bridge_v3(
+        llm_graph_input_rs * inp, ggml_tensor * emb, ggml_tensor * hidden, int il) {
+    // This graph mirrors qwen_mash/ple_adapter/native_bridge.py.  Unlike the
+    // earlier one-stream adapter, the source Qwen3.8 PLE keeps four 2560-wide
+    // lanes until the trainable output bridge mixes them back into Qwen3.5.
+    auto & l = model.layers[il];
+    const int64_t hc = 4;
+    const int64_t hc_dim = hc*n_embd;
+    auto f32 = [&](ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+    };
+    auto rms_norm = [&](ggml_tensor * x, ggml_tensor * weight) {
+        return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), f32(weight));
+    };
+    auto repeat_lanes = [&](ggml_tensor * x) {
+        // x is [n_embd, n_tokens]; return [n_embd, 4, n_tokens].
+        return ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens),
+                n_embd, hc, n_tokens, 1);
+    };
+    auto repeat_lane_parameter = [&](ggml_tensor * x) {
+        // Parameter storage is [n_embd, 4]; broadcast it over tokens.
+        return ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, f32(x), n_embd, hc, 1),
+                n_embd, hc, n_tokens, 1);
+    };
+
+    // Frozen native key and the trainable Qwen3.5 query translator.
+    ggml_tensor * key = rms_norm(build_lora_mm(l.ple_v3_native_key, emb), l.ple_v3_native_norm_key);
+    ggml_tensor * query_shared = build_lora_mm(l.ple_v3_query, hidden);
+    ggml_tensor * query = repeat_lanes(query_shared);
+    query = ggml_add(ctx0, ggml_mul(ctx0, query, repeat_lane_parameter(l.ple_v3_query_lane_scale)),
+            repeat_lane_parameter(l.ple_v3_query_lane_bias));
+    query = rms_norm(ggml_reshape_2d(ctx0, query, hc_dim, n_tokens), l.ple_v3_native_norm_query);
+
+    // Independent sigmoid gate for each token/lane.  It is deliberately
+    // applied before the causal convolution, so closed entries cannot pollute
+    // future positions in that lane's convolution state.
+    ggml_tensor * key3 = ggml_reshape_3d(ctx0, key, n_embd, hc, n_tokens);
+    ggml_tensor * query3 = ggml_reshape_3d(ctx0, query, n_embd, hc, n_tokens);
+    // sum_rows has an F32-only CPU kernel.  Keep this explicit because a
+    // backend partition may place the reduction on CPU even when the matrix
+    // multiplies are offloaded to Vulkan.
+    ggml_tensor * score = ggml_scale(ctx0, ggml_sum_rows(ctx0, f32(ggml_mul(ctx0, key3, query3))),
+            1.0f / sqrtf((float) n_embd));
+    ggml_tensor * magnitude = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, score),
+            std::numeric_limits<float>::min(), INFINITY));
+    ggml_tensor * signed_sqrt = ggml_mul(ctx0, ggml_sgn(ctx0, score), magnitude);
+    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_div(ctx0,
+            ggml_add(ctx0, signed_sqrt, f32(l.ple_v3_gate_bias)), f32(l.ple_v3_gate_temperature)));
+    cb(gate, "qwen35_ple_v3_gate", il);
+
+    ggml_tensor * value = build_lora_mm(l.ple_v3_native_value, emb);
+    ggml_tensor * value_hc = repeat_lanes(value);
+    ggml_tensor * value_norm = rms_norm(ggml_reshape_2d(ctx0, value_hc, hc_dim, n_tokens),
+            l.ple_v3_native_norm_conv);
+    ggml_tensor * z = ggml_mul(ctx0, ggml_reshape_3d(ctx0, value_norm, n_embd, hc, n_tokens), gate);
+    cb(z, "qwen35_ple_v3_gated_value", il);
+
+    // Four-lane, 10240-channel causal depthwise convolution, using the PLE
+    // recurrent-state row allocated from hparams.dsv4_hc_mult = 4.
+    const int64_t kern = 4;
+    const int64_t dil = hparams.ple_ngram_size;
+    const int64_t hist = (kern - 1)*dil;
+    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+            ggml_reshape_3d(ctx0, z, hc_dim, n_seq_tokens, n_seqs), hist, hc_dim, il);
+    ggml_tensor * conv = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        const int64_t start = hist - (kern - 1 - k)*dil;
+        ggml_tensor * shifted = ggml_cont(ctx0, ggml_transpose(ctx0,
+                ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                        padded->nb[1], padded->nb[2], ggml_row_size(padded->type, start))));
+        ggml_tensor * wk = ggml_cont(ctx0, ggml_view_2d(ctx0, l.ple_v3_native_conv1d, 1, hc_dim,
+                l.ple_v3_native_conv1d->nb[1], k*l.ple_v3_native_conv1d->nb[0]));
+        wk = ggml_reshape_1d(ctx0, f32(wk), hc_dim);
+        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+        conv = conv ? ggml_add(ctx0, conv, term) : term;
+    }
+    conv = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_silu(ctx0, conv)), n_embd, hc, n_tokens);
+    ggml_tensor * feature_hc = ggml_add(ctx0, z, conv);
+    cb(feature_hc, "qwen35_ple_v3_feature", il);
+
+    // Softmax over lanes independently for every hidden feature, then collapse
+    // [n_embd, 4, tokens] to the 2560-wide output bridge input.
+    ggml_tensor * lane_logits = ggml_cont(ctx0, ggml_transpose(ctx0, f32(l.ple_v3_output_lane_logits)));
+    lane_logits = ggml_soft_max(ctx0, lane_logits);
+    lane_logits = ggml_cont(ctx0, ggml_transpose(ctx0, lane_logits));
+    ggml_tensor * lane_weights = repeat_lane_parameter(lane_logits);
+    // The transpose makes the four lane values the reduction dimension, but
+    // sum_rows requires that dimension to have a unit element stride on CPU.
+    // Materialize it before reducing: this also makes CPU/Vulkan partitioning
+    // deterministic for this small [4, 2560, tokens] intermediate.
+    ggml_tensor * mixed_t = ggml_sum_rows(ctx0, ggml_cont(ctx0, f32(ggml_transpose(ctx0,
+            ggml_mul(ctx0, feature_hc, lane_weights)))));
+    ggml_tensor * mixed = ggml_reshape_2d(ctx0, ggml_cont(ctx0, mixed_t), n_embd, n_tokens);
+    ggml_tensor * feature35 = build_lora_mm(l.ple_v3_output, mixed);
+
+    // PyTorch uses RMS(hidden) per token as a detached scale.  At inference
+    // detaching is irrelevant; compute sqrt(mean(hidden^2)) explicitly.
+    ggml_tensor * hidden_rms = ggml_sqrt(ctx0, ggml_scale(ctx0,
+            ggml_sum_rows(ctx0, ggml_sqr(ctx0, f32(hidden))), 1.0f / (float) n_embd));
+    ggml_tensor * delta = ggml_mul(ctx0, feature35, hidden_rms);
+    delta = ggml_mul(ctx0, delta, f32(l.ple_v3_residual_budget));
+    delta = ggml_mul(ctx0, delta, f32(l.ple_v3_alpha));
+    // Reuse --ngram-gate as an inference-only V3 strength multiplier.  This
+    // is intentionally outside the learned adapter: 0 is an exact base-model
+    // control, while intermediate values allow generation-stability A/B tests
+    // without rewriting the multi-gigabyte GGUF.
+    delta = ggml_scale(ctx0, delta, hparams.qwen35_ngram_gate);
+    cb(delta, "qwen35_ple_v3_delta", il);
+    return delta;
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(

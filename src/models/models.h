@@ -2249,6 +2249,15 @@ struct llama_model_qwen35 : public llama_model_base {
         // Optional Flash-Next PLE lookup and the fixed table-to-hidden glue.
         ggml_tensor * build_inp_ngram(const llama_kv_cache_context * mctx);
 
+        ggml_tensor * build_ple_adapter(llm_graph_input_rs * inp, ggml_tensor * emb,
+                                        ggml_tensor * hidden, int il);
+        ggml_tensor * build_ple_native_bridge_v3(llm_graph_input_rs * inp, ggml_tensor * emb,
+                                                 ggml_tensor * hidden, int il);
+        ggml_tensor * build_conv_state_at(llm_graph_input_rs * inp, ggml_tensor * state,
+                                          ggml_tensor * x, int64_t state_cols,
+                                          int64_t channels, int il);
+        std::map<ggml_tensor *, ggml_tensor *> ple_rs_rows;
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
